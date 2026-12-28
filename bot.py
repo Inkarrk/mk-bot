@@ -180,6 +180,7 @@ def verify(request: Request):
 @app.post("/webhook")
 async def incoming(request: Request):
     data = await request.json()
+    print(data, flush=True)
     for e in data.get("entry", []):
         for c in e.get("changes", []):
             for m in c["value"].get("messages", []):
