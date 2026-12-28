@@ -161,6 +161,7 @@ def handle(user, text):
     return recommend(st, t)
 
 def send(to, body):
+    if to.startswith("77"): to = "78" + to[1:]
     r = requests.post(f"https://graph.facebook.com/{os.getenv('GRAPH_VERSION','v23.0')}/{os.environ['PHONE_ID']}/messages",
         headers={"Authorization": "Bearer " + os.environ["WA_TOKEN"]}, timeout=20,
         json={"messaging_product": "whatsapp", "to": to, "type": "text", "text": {"body": body[:4000]}})
