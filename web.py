@@ -83,3 +83,127 @@ def page():
 @app.post("/chat")
 def chat(d: dict):
     return {"reply": handle(d["user"], d["text"])}
+
+
+# Official 360dialog WhatsApp Sandbox integration.
+# Only D360_API_KEY needs to be added to the Render environment.
+import hashlib
+import hmac
+import threading
+from collections import OrderedDict
+from fastapi import BackgroundTasks, HTTPException
+
+D360_BASE = "https://waba-sandbox.360dialog.io/v1"
+D360_PUBLIC_URL = "https://mk-bot-pplg.onrender.com"
+_D360_LOCK = threading.Lock()
+_D360_SEEN = OrderedDict()
+
+
+def _d360_key():
+    return os.getenv("D360_API_KEY", "").strip()
+
+
+def _d360_webhook_token(key):
+    # An unguessable webhook path without exposing the API key itself.
+    return hmac.new(key.encode(), b"mk-family-360dialog-webhook-v1", hashlib.sha256).hexdigest()
+
+
+@app.on_event("startup")
+def register_360dialog_webhook():
+    key = _d360_key()
+    if not key:
+        print("360dialog: D360_API_KEY not configured; web chat remains available.", flush=True)
+        return
+    public_url = (os.getenv("RENDER_EXTERNAL_URL") or D360_PUBLIC_URL).rstrip("/")
+    url = f"{public_url}/whatsapp/{_d360_webhook_token(key)}"
+    try:
+        response = requests.post(
+            f"{D360_BASE}/configs/webhook",
+            headers={"D360-API-KEY": key},
+            json={"url": url},
+            timeout=(5, 15),
+        )
+        if response.ok:
+            print("360dialog: webhook registered successfully.", flush=True)
+        else:
+            print(f"360dialog: webhook registration failed (HTTP {response.status_code}).", flush=True)
+    except requests.RequestException as exc:
+        print(f"360dialog: webhook registration failed ({type(exc).__name__}).", flush=True)
+
+
+def _d360_send(sender, recipient_field, reply):
+    data = {
+        "messaging_product": "whatsapp",
+        recipient_field: sender,
+        "type": "text",
+        "text": {"body": reply[:4000]},
+    }
+    if recipient_field == "to":
+        data["recipient_type"] = "individual"
+    try:
+        response = requests.post(
+            f"{D360_BASE}/messages",
+            headers={"D360-API-KEY": _d360_key()},
+            json=data,
+            timeout=(5, 20),
+        )
+        if response.ok:
+            print("360dialog: reply sent.", flush=True)
+        else:
+            print(f"360dialog: reply failed (HTTP {response.status_code}).", flush=True)
+        return response.ok
+    except requests.RequestException as exc:
+        print(f"360dialog: reply failed ({type(exc).__name__}).", flush=True)
+        return False
+
+
+def _d360_process(data):
+    # Status notifications are ignored; only incoming text invokes the bot.
+    for entry in data.get("entry", []):
+        for change in entry.get("changes", []):
+            for message in change.get("value", {}).get("messages", []):
+                if message.get("type") != "text":
+                    continue
+                if message.get("from"):
+                    sender, recipient_field = message["from"], "to"
+                elif message.get("from_user_id"):
+                    sender, recipient_field = message["from_user_id"], "recipient"
+                else:
+                    continue
+                text = message.get("text", {}).get("body")
+                if not isinstance(text, str) or not text.strip():
+                    continue
+                msg_id = message.get("id")
+                # A sandbox has a single recipient; serialize messages and
+                # suppress provider retries to avoid wasting its message quota.
+                with _D360_LOCK:
+                    if msg_id and msg_id in _D360_SEEN:
+                        continue
+                    if msg_id:
+                        _D360_SEEN[msg_id] = True
+                        if len(_D360_SEEN) > 1024:
+                            _D360_SEEN.popitem(last=False)
+                    try:
+                        reply = handle("wa:" + str(sender), text.strip())
+                        if not isinstance(reply, str) or not reply.strip():
+                            reply = "Извините, попробуйте ещё раз."
+                    except Exception as exc:
+                        print(f"360dialog: bot error ({type(exc).__name__}).", flush=True)
+                        reply = "Извините, не удалось ответить. Попробуйте ещё раз."
+                    _d360_send(sender, recipient_field, reply)
+
+
+@app.post("/whatsapp/{token}")
+async def whatsapp_360dialog(token: str, request: Request, background_tasks: BackgroundTasks):
+    key = _d360_key()
+    if not key or not hmac.compare_digest(token, _d360_webhook_token(key)):
+        raise HTTPException(status_code=404)
+    try:
+        data = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Invalid event")
+    # Acknowledge before the potentially slow Gemini response.
+    background_tasks.add_task(_d360_process, data)
+    return {"ok": True}
